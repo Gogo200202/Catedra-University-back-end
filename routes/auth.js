@@ -4,10 +4,13 @@ const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const Student = require('../models/Student');
 const Admin = require('../models/Admin');
+const University = require('../models/Education');
 const { auth, authorize, JWT_SECRET } = require('../middleware/auth');
 
 const MIN_PASSWORD_LENGTH = 8;
 const ADMIN_ACCOUNT_ROLES = ['student', 'teacher', 'admin'];
+const DEGREE_LEVELS = ['Bachelor', 'Master', 'Doctorate'];
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function generateToken(user, accountType) {
   const claims = { id: user._id, role: user.role };
@@ -21,9 +24,13 @@ function userResponse(user, token) {
     name: user.name,
     email: user.email ?? null,
     facultyNumber: user.facultyNumber ?? null,
+    degree: user.degree ?? null,
+    major: user.major ?? null,
     professorId: user.professorId ?? null,
     photoUrl: user.photoUrl ?? null,
     role: user.role,
+    createdAt: user.createdAt ?? null,
+    updatedAt: user.updatedAt ?? null,
     jwt: token,
   };
 }
@@ -34,6 +41,8 @@ function publicAccount(user) {
     name: user.name,
     email: user.email ?? null,
     facultyNumber: user.facultyNumber ?? null,
+    degree: user.degree ?? null,
+    major: user.major ?? null,
     professorId: user.professorId ?? null,
     photoUrl: user.photoUrl ?? null,
     role: user.role,
@@ -43,11 +52,11 @@ function publicAccount(user) {
 router.post('/register', async (req, res) => {
   try {
     const { name, email, facultyNumber, password } = req.body;
-    const cleanEmail = String(email || '').trim();
+    const cleanEmail = String(email || '').trim().toLowerCase();
     const cleanFacultyNumber = String(facultyNumber || '').trim();
 
-    if (!cleanEmail && !cleanFacultyNumber) {
-      return res.status(400).json({ error: 'Email or faculty number is required' });
+    if (!cleanEmail || !EMAIL_PATTERN.test(cleanEmail)) {
+      return res.status(400).json({ error: 'A valid email address is required' });
     }
     if (!password || String(password).length < MIN_PASSWORD_LENGTH) {
       return res.status(400).json({ error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters` });
@@ -79,10 +88,12 @@ router.post('/register', async (req, res) => {
 
 router.post('/admin/accounts', auth, authorize('admin', 'systemAdmin'), async (req, res) => {
   try {
-    const { name, facultyNumber, email, password, role } = req.body;
+    const { name, facultyNumber, email, password, role, degree, major } = req.body;
     const cleanName = String(name || '').trim();
     const cleanFacultyNumber = String(facultyNumber || '').trim();
-    const cleanEmail = String(email || '').trim();
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const cleanDegree = String(degree || '').trim();
+    const cleanMajor = String(major || '').trim();
     const userRole = ADMIN_ACCOUNT_ROLES.includes(role) ? role : 'student';
 
     if (!cleanName) return res.status(400).json({ error: 'Name is required' });
@@ -91,6 +102,23 @@ router.post('/admin/accounts', auth, authorize('admin', 'systemAdmin'), async (r
     }
     if (userRole === 'student' && !cleanFacultyNumber) {
       return res.status(400).json({ error: 'Faculty number is required for student accounts' });
+    }
+    if (userRole === 'student' && (!cleanEmail || !EMAIL_PATTERN.test(cleanEmail))) {
+      return res.status(400).json({ error: 'A valid email address is required for student accounts' });
+    }
+    if (userRole === 'student') {
+      if (!DEGREE_LEVELS.includes(cleanDegree)) {
+        return res.status(400).json({ error: 'Degree is required and must be Bachelor, Master, or Doctorate' });
+      }
+      if (!cleanMajor) {
+        return res.status(400).json({ error: 'Major is required for student accounts' });
+      }
+      const educationDoc = await University.findOne({});
+      const education = educationDoc ? educationDoc.toObject({ flattenMaps: true }) : null;
+      const majorsForDegree = education?.[cleanDegree]?.degree;
+      if (!majorsForDegree || !Object.prototype.hasOwnProperty.call(majorsForDegree, cleanMajor)) {
+        return res.status(400).json({ error: 'Selected major does not belong to the selected degree' });
+      }
     }
 
     const duplicateFilters = [];
@@ -115,7 +143,13 @@ router.post('/admin/accounts', auth, authorize('admin', 'systemAdmin'), async (r
       password: String(password),
       role: userRole,
     };
-    if (userRole !== 'admin') accountData.facultyNumber = cleanFacultyNumber || null;
+    if (userRole === 'student') {
+      accountData.facultyNumber = cleanFacultyNumber;
+      accountData.degree = cleanDegree;
+      accountData.major = cleanMajor;
+    } else if (userRole !== 'admin') {
+      accountData.facultyNumber = cleanFacultyNumber || null;
+    }
 
     const account = await Model.create(accountData);
 
@@ -142,7 +176,7 @@ router.post('/login', async (req, res) => {
 
     if (role === 'student') {
       user = await Student.findOne({
-        $or: [{ facultyNumber: loginId }, { email: loginId }],
+        $or: [{ facultyNumber: loginId }, { email: loginId.toLowerCase() }],
       });
       if (user) {
         accountType = 'student';
@@ -172,7 +206,7 @@ router.post('/login', async (req, res) => {
       });
       if (!user && !role) {
         user = await Student.findOne({
-          $or: [{ facultyNumber: loginId }, { email: loginId }],
+          $or: [{ facultyNumber: loginId }, { email: loginId.toLowerCase() }],
         });
         if (user) {
           accountType = 'student';
@@ -214,8 +248,8 @@ router.put('/me', auth, async (req, res) => {
     }
 
     const user = req.user;
-    if (name !== undefined) user.name = name;
-    if (email !== undefined) user.email = email;
+    if (name !== undefined) user.name = String(name).trim() || user.name;
+    if (email !== undefined) user.email = String(email).trim().toLowerCase() || null;
     if (photoUrl !== undefined) user.photoUrl = photoUrl;
     if (password) user.password = String(password);
     await user.save();
@@ -223,6 +257,9 @@ router.put('/me', auth, async (req, res) => {
     const token = req.headers.authorization.split(' ')[1];
     res.json(userResponse(user, token));
   } catch (err) {
+    if (err && err.code === 11000) {
+      return res.status(400).json({ error: 'Email is already registered' });
+    }
     res.status(400).json({ error: err.message });
   }
 });

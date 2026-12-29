@@ -4,6 +4,8 @@ const bcrypt = require('bcryptjs');
 const StudentSchema = new mongoose.Schema({
   name: { type: String, required: true, trim: true },
   facultyNumber: { type: String, trim: true, required: true },
+  degree: { type: String, enum: ['Bachelor', 'Master', 'Doctorate'], default: null },
+  major: { type: String, trim: true, default: null },
   email: { type: String, trim: true, default: null },
   password: { type: String, required: true },
   photoUrl: { type: String, default: null },
