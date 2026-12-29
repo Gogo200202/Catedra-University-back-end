@@ -2,54 +2,199 @@ const express = require('express');
 const router = express.Router();
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
-const { auth, JWT_SECRET } = require('../middleware/auth');
+const Student = require('../models/Student');
+const Admin = require('../models/Admin');
+const { auth, authorize, JWT_SECRET } = require('../middleware/auth');
 
-function generateToken(user) {
-  return jwt.sign({ id: user._id, role: user.role }, JWT_SECRET, { expiresIn: '7d' });
+const MIN_PASSWORD_LENGTH = 8;
+const ADMIN_ACCOUNT_ROLES = ['student', 'teacher', 'admin'];
+
+function generateToken(user, accountType) {
+  const claims = { id: user._id, role: user.role };
+  if (accountType) claims.accountType = accountType;
+  return jwt.sign(claims, JWT_SECRET, { expiresIn: '7d' });
 }
 
 function userResponse(user, token) {
   return {
     id: user._id,
     name: user.name,
-    email: user.email,
-    photoUrl: user.photoUrl,
+    email: user.email ?? null,
+    facultyNumber: user.facultyNumber ?? null,
+    professorId: user.professorId ?? null,
+    photoUrl: user.photoUrl ?? null,
     role: user.role,
     jwt: token,
   };
 }
 
+function publicAccount(user) {
+  return {
+    id: user._id,
+    name: user.name,
+    email: user.email ?? null,
+    facultyNumber: user.facultyNumber ?? null,
+    professorId: user.professorId ?? null,
+    photoUrl: user.photoUrl ?? null,
+    role: user.role,
+  };
+}
+
 router.post('/register', async (req, res) => {
   try {
-    const { name, email, password, role } = req.body;
+    const { name, email, facultyNumber, password } = req.body;
+    const cleanEmail = String(email || '').trim();
+    const cleanFacultyNumber = String(facultyNumber || '').trim();
 
-    const existing = await User.findOne({ email });
-    if (existing) return res.status(400).json({ error: 'Email already registered' });
+    if (!cleanEmail && !cleanFacultyNumber) {
+      return res.status(400).json({ error: 'Email or faculty number is required' });
+    }
+    if (!password || String(password).length < MIN_PASSWORD_LENGTH) {
+      return res.status(400).json({ error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters` });
+    }
 
-    const allowedRoles = ['student'];
-    const userRole = allowedRoles.includes(role) ? role : 'student';
+    const duplicateFilters = [];
+    if (cleanEmail) duplicateFilters.push({ email: cleanEmail });
+    if (cleanFacultyNumber) duplicateFilters.push({ facultyNumber: cleanFacultyNumber });
 
-    const user = await User.create({ name, email, password, role: userRole });
-    const token = generateToken(user);
+    const existing = await Student.findOne({ $or: duplicateFilters });
+    if (existing) {
+      return res.status(400).json({ error: 'Account with these credentials is already registered' });
+    }
 
-    res.status(201).json(userResponse(user, token));
+    const student = await Student.create({
+      name,
+      email: cleanEmail || null,
+      facultyNumber: cleanFacultyNumber || null,
+      password: String(password),
+      role: 'student',
+    });
+    const token = generateToken(student, 'student');
+
+    res.status(201).json(userResponse(student, token));
   } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+router.post('/admin/accounts', auth, authorize('admin', 'systemAdmin'), async (req, res) => {
+  try {
+    const { name, facultyNumber, email, password, role } = req.body;
+    const cleanName = String(name || '').trim();
+    const cleanFacultyNumber = String(facultyNumber || '').trim();
+    const cleanEmail = String(email || '').trim();
+    const userRole = ADMIN_ACCOUNT_ROLES.includes(role) ? role : 'student';
+
+    if (!cleanName) return res.status(400).json({ error: 'Name is required' });
+    if (!password || String(password).length < MIN_PASSWORD_LENGTH) {
+      return res.status(400).json({ error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters` });
+    }
+    if (userRole === 'student' && !cleanFacultyNumber) {
+      return res.status(400).json({ error: 'Faculty number is required for student accounts' });
+    }
+
+    const duplicateFilters = [];
+    if (cleanFacultyNumber && userRole !== 'admin') duplicateFilters.push({ facultyNumber: cleanFacultyNumber });
+    if (cleanEmail) duplicateFilters.push({ email: cleanEmail });
+
+    const Model = userRole === 'student' ? Student : userRole === 'admin' ? Admin : User;
+
+    if (duplicateFilters.length) {
+      const existing = await Model.findOne({ $or: duplicateFilters });
+      if (existing) {
+        if (cleanFacultyNumber && existing.facultyNumber === cleanFacultyNumber) {
+          return res.status(400).json({ error: 'Faculty number is already registered' });
+        }
+        return res.status(400).json({ error: 'Email is already registered' });
+      }
+    }
+
+    const accountData = {
+      name: cleanName,
+      email: cleanEmail || null,
+      password: String(password),
+      role: userRole,
+    };
+    if (userRole !== 'admin') accountData.facultyNumber = cleanFacultyNumber || null;
+
+    const account = await Model.create(accountData);
+
+    res.status(201).json(publicAccount(account));
+  } catch (err) {
+    if (err && err.code === 11000) {
+      return res.status(400).json({ error: 'Faculty number or email is already registered' });
+    }
     res.status(400).json({ error: err.message });
   }
 });
 
 router.post('/login', async (req, res) => {
   try {
-    const { email, password } = req.body;
+    const { identifier, email, password, role } = req.body;
+    const loginId = String(identifier || email || '').trim();
 
-    const user = await User.findOne({ email });
+    if (!loginId || !password) {
+      return res.status(400).json({ error: 'Identifier and password are required' });
+    }
+
+    let user = null;
+    let accountType;
+
+    if (role === 'student') {
+      user = await Student.findOne({
+        $or: [{ facultyNumber: loginId }, { email: loginId }],
+      });
+      if (user) {
+        accountType = 'student';
+      } else {
+        // Legacy student records stored in `users` before the Students collection existed.
+        user = await User.findOne({
+          role: 'student',
+          $or: [{ email: loginId }, { facultyNumber: loginId }],
+        });
+      }
+    } else if (role === 'admin') {
+      user = await Admin.findOne({
+        $or: [{ email: loginId }, { name: loginId }],
+      });
+      if (user) {
+        accountType = 'admin';
+      } else {
+        // Legacy admin records stored in `users` before the `admin` collection existed.
+        user = await User.findOne({
+          role: { $in: ['admin', 'systemAdmin'] },
+          $or: [{ email: loginId }, { facultyNumber: loginId }, { name: loginId }],
+        });
+      }
+    } else {
+      user = await User.findOne({
+        $or: [{ email: loginId }, { facultyNumber: loginId }],
+      });
+      if (!user && !role) {
+        user = await Student.findOne({
+          $or: [{ facultyNumber: loginId }, { email: loginId }],
+        });
+        if (user) {
+          accountType = 'student';
+        } else {
+          user = await Admin.findOne({
+            $or: [{ email: loginId }, { name: loginId }],
+          });
+          if (user) accountType = 'admin';
+        }
+      }
+    }
+
     if (!user) return res.status(401).json({ error: 'Invalid credentials' });
 
     const isMatch = await user.comparePassword(password);
     if (!isMatch) return res.status(401).json({ error: 'Invalid credentials' });
 
-    const token = generateToken(user);
+    if (role && user.role !== role) {
+      return res.status(403).json({ error: 'The selected account role does not match the authenticated account' });
+    }
 
+    const token = generateToken(user, accountType);
     res.json(userResponse(user, token));
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -64,11 +209,15 @@ router.get('/me', auth, async (req, res) => {
 router.put('/me', auth, async (req, res) => {
   try {
     const { name, email, photoUrl, password } = req.body;
+    if (password && String(password).length < MIN_PASSWORD_LENGTH) {
+      return res.status(400).json({ error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters` });
+    }
+
     const user = req.user;
     if (name !== undefined) user.name = name;
     if (email !== undefined) user.email = email;
     if (photoUrl !== undefined) user.photoUrl = photoUrl;
-    if (password) user.password = password;
+    if (password) user.password = String(password);
     await user.save();
 
     const token = req.headers.authorization.split(' ')[1];

@@ -1,5 +1,7 @@
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
+const Student = require('../models/Student');
+const Admin = require('../models/Admin');
 const Professor = require('../models/Professor');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'catedra-university-secret-key';
@@ -31,7 +33,17 @@ const auth = async (req, res, next) => {
       return next();
     }
 
-    const user = await User.findById(decoded.id).select('-password');
+    let user = null;
+    if (decoded.accountType === 'student' || (!decoded.accountType && decoded.role === 'student')) {
+      user = await Student.findById(decoded.id).select('-password');
+      if (!user) user = await User.findById(decoded.id).select('-password');
+    } else if (decoded.accountType === 'admin' || decoded.role === 'admin' || decoded.role === 'systemAdmin') {
+      user = await Admin.findById(decoded.id).select('-password');
+      if (!user) user = await User.findById(decoded.id).select('-password');
+    } else {
+      user = await User.findById(decoded.id).select('-password');
+    }
+
     if (!user) return res.status(401).json({ error: 'User not found' });
     req.user = user;
     next();
