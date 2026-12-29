@@ -8,10 +8,12 @@ var projectsRouter = require('./routes/projects');
 var publicationsRouter = require('./routes/publications');
 var professorsRouter = require('./routes/professors');
 var educationRouter = require('./routes/education');
+var schedulesRouter = require('./routes/schedules');
 
 var User = require('./models/User');
 var Student = require('./models/Student');
 var Admin = require('./models/Admin');
+var Schedule = require('./models/Schedule');
 
 var app = express();
 
@@ -27,6 +29,7 @@ mongoose.connect('mongodb://localhost:27017/Catedra_University')
     await User.createIndexes();
     await Student.createIndexes();
     await Admin.createIndexes();
+    await Schedule.createIndexes();
 
     // Move legacy admin accounts from `users` into the dedicated `admin` collection.
     // Uses the raw collection driver so existing password hashes and _id values are preserved.
@@ -52,5 +55,6 @@ app.use('/research/projects', projectsRouter);
 app.use('/research/publications', publicationsRouter);
 app.use('/professors', professorsRouter);
 app.use('/education', educationRouter);
+app.use('/schedules', schedulesRouter);
 
 module.exports = app;
